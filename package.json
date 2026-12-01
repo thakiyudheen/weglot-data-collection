@@ -1,0 +1,21 @@
+{
+  "name": "weglot-crawler-automation",
+  "version": "1.0.0",
+  "description": "Logs in to Weglot, crawls dashboard tables by row type and posts results to a sheet webhook",
+  "main": "index.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node local.js",
+    "auth:check": "node auth-check.js",
+    "save:session": "node scripts/save-weglot-cookies.js",
+    "postinstall": "node node_modules/puppeteer/install.mjs"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^5.3.0",
+    "puppeteer": "^25.10.0",
+    "puppeteer-extra": "^3.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2"
+  }
+}
