@@ -1,4 +1,3 @@
-const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
@@ -24,50 +23,18 @@ const { isDryRun, isHeadless, requestJitter, sleep } = require('./utils');
 
 const logger = loggerFactory(SERVICE_NAME);
 
-const SESSION_FILE_PATH =
-  process.env.WEGLOT_SESSION_PATH ||
-  path.join(__dirname, '.session', 'weglot_cookies.json');
-// Persistent profile is optional. In production (Render) set
-// WEGLOT_USER_DATA_DIR=/tmp/weglot-user-data and provide cookies via
-// WEGLOT_COOKIES_JSON or a Render Secret File.
+// Docker uses the same persistent Chrome profile pattern as the Google
+// crawler: the profile lives in chrome_session/ next to the app.
 const USER_DATA_DIR = String(
-  process.env.WEGLOT_USER_DATA_DIR ||
-    (fs.existsSync(path.join(__dirname, 'user_data')) ? './user_data' : '')
+  process.env.WEGLOT_USER_DATA_DIR || path.join(__dirname, 'chrome_session')
 ).trim();
 const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
 const USERNAME_SELECTOR = '#username, input[name="_username"]';
 const PASSWORD_SELECTOR = '#password, input[name="_password"]';
 const LOGIN_BUTTON_SELECTOR =
   '#login-form button[name="login"], #login-form button.g-recaptcha, #login-form button[type="submit"]';
-
-// Hosted platforms start from a clean image. This writes the saved browser
-// cookies to WEGLOT_SESSION_PATH before Puppeteer launches.
-if (process.env.WEGLOT_COOKIES_JSON) {
-  try {
-    const cookies = JSON.parse(process.env.WEGLOT_COOKIES_JSON);
-    if (Array.isArray(cookies) && cookies.length > 0) {
-      fs.mkdirSync(path.dirname(SESSION_FILE_PATH), { recursive: true });
-      fs.writeFileSync(
-        SESSION_FILE_PATH,
-        JSON.stringify(cookies, null, 2),
-        { mode: 0o600 }
-      );
-      logger.info(
-        { count: cookies.length, path: SESSION_FILE_PATH },
-        'Wrote Weglot session cookies from WEGLOT_COOKIES_JSON'
-      );
-    } else {
-      logger.warn('WEGLOT_COOKIES_JSON is not a non-empty array');
-    }
-  } catch (err) {
-    logger.warn(
-      { err: err.message },
-      'Could not write Weglot session cookies from WEGLOT_COOKIES_JSON'
-    );
-  }
-}
 
 class WeglotAuthError extends Error {
   constructor(message) {
@@ -79,43 +46,6 @@ class WeglotAuthError extends Error {
 // ==========================================
 // Session and authentication
 // ==========================================
-
-async function restoreSession(page) {
-  if (!fs.existsSync(SESSION_FILE_PATH)) return false;
-
-  try {
-    const cookies = JSON.parse(fs.readFileSync(SESSION_FILE_PATH, 'utf8'));
-    if (!Array.isArray(cookies) || cookies.length === 0) return false;
-    await page.setCookie(...cookies);
-    logger.info(
-      { count: cookies.length, source: SESSION_FILE_PATH },
-      'Restored Weglot session cookies'
-    );
-    return true;
-  } catch (err) {
-    logger.warn(
-      { err: err.message, path: SESSION_FILE_PATH },
-      'Could not read Weglot session file'
-    );
-    return false;
-  }
-}
-
-async function saveSession(page) {
-  try {
-    const cookies = await page.cookies();
-    if (cookies.length === 0) return;
-    fs.mkdirSync(path.dirname(SESSION_FILE_PATH), { recursive: true });
-    fs.writeFileSync(
-      SESSION_FILE_PATH,
-      JSON.stringify(cookies, null, 2),
-      { mode: 0o600 }
-    );
-    logger.info({ count: cookies.length }, 'Saved Weglot session cookies');
-  } catch (err) {
-    logger.warn({ err: err.message }, 'Could not save Weglot session cookies');
-  }
-}
 
 async function isLoginPage(page) {
   const url = page.url();
@@ -145,6 +75,44 @@ async function gotoAfterLogin(page, targetUrl) {
 }
 
 /**
+ * Logs what the page shows: URL, title, login form text, its fields and
+ * buttons, any error messages, and whether reCAPTCHA is on the page.
+ */
+async function logLoginPageState(page, label) {
+  const state = await page
+    .evaluate(() => {
+      const textOf = (el) =>
+        el ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      const form = document.querySelector('#login-form');
+      const fieldRoot = form || document;
+      return {
+        url: location.href,
+        title: document.title,
+        loginFormFound: Boolean(form),
+        formText: textOf(form).slice(0, 1000),
+        fields: Array.from(fieldRoot.querySelectorAll('input, button, label')).map((el) => ({
+          tag: el.tagName.toLowerCase(),
+          name: el.getAttribute('name'),
+          id: el.id || null,
+          type: el.getAttribute('type'),
+          text: textOf(el) || el.value || null,
+        })),
+        alerts: Array.from(
+          document.querySelectorAll('[role="alert"], .alert, .error, .invalid-feedback, .form-error')
+        )
+          .map(textOf)
+          .filter(Boolean)
+          .slice(0, 10),
+        recaptchaFrames: document.querySelectorAll('iframe[src*="recaptcha"]').length,
+        bodyText: textOf(document.body).slice(0, 1000),
+      };
+    })
+    .catch((err) => ({ evaluateError: err.message, url: page.url() }));
+
+  logger.warn({ label, ...state }, 'Weglot login page state');
+}
+
+/**
  * Goes to the Weglot login page and signs in with WEGLOT_EMAIL and
  * WEGLOT_PASSWORD. The login button is the reCAPTCHA-enabled submit button.
  */
@@ -164,7 +132,6 @@ async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
 
   if (!(await isLoginPage(page))) {
     logger.info('Weglot session is active');
-    await saveSession(page);
     await gotoAfterLogin(page, targetUrl);
     return;
   }
@@ -181,6 +148,7 @@ async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
     { url: page.url(), emailChars: email.length, passwordChars: password.length },
     'Filling Weglot login form'
   );
+  await logLoginPageState(page, 'before-fill');
 
   try {
     await page.waitForSelector(USERNAME_SELECTOR, { timeout: 30000 });
@@ -192,54 +160,63 @@ async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
     await page.click(LOGIN_BUTTON_SELECTOR);
     logger.info('Clicked Weglot login button');
   } catch (err) {
+    await logLoginPageState(page, 'submit-failed');
     throw new WeglotAuthError(`Could not submit Weglot login: ${err.message}`);
   }
 
+  await sleep(3000);
+  await logLoginPageState(page, 'after-submit');
+
   const deadline = Date.now() + LOGIN_TIMEOUT_MS;
+  let lastStateLog = Date.now();
   while (Date.now() < deadline) {
     if (!(await isLoginPage(page))) {
-      logger.info('Signed in to Weglot');
-      await saveSession(page);
+      logger.info({ url: page.url() }, 'Signed in to Weglot');
       await gotoAfterLogin(page, targetUrl);
       return;
+    }
+    if (Date.now() - lastStateLog >= 15000) {
+      lastStateLog = Date.now();
+      await logLoginPageState(page, 'still-on-login');
     }
     await sleep(1500);
   }
 
+  await logLoginPageState(page, 'timeout');
   throw new WeglotAuthError(
     `Weglot login unsuccessful, still on ${page.url()}. If reCAPTCHA is blocking, run HEADLESS=false and sign in once manually.`
   );
 }
 
-async function openWeglotSession({ headless = false } = {}) {
+async function openWeglotSession({ headless = true } = {}) {
+  const isProduction = process.env.NODE_ENV === 'production';
+
   logger.info(
-    { headless, userDataDir: USER_DATA_DIR || null },
+    { headless, userDataDir: USER_DATA_DIR },
     'Launching Puppeteer for Weglot'
   );
 
-  const launchOptions = {
+  const browser = await puppeteer.launch({
     headless,
-    defaultViewport: headless ? DEFAULT_VIEWPORT : null,
-    timeout: 60000,
+    userDataDir: USER_DATA_DIR,
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
+      '--lang=en-US',
+      `--window-size=${DEFAULT_VIEWPORT.width},${DEFAULT_VIEWPORT.height}`,
       '--disable-blink-features=AutomationControlled',
+      ...(isProduction
+        ? ['--disable-dev-shm-usage', '--single-process', '--no-zygote']
+        : []),
       ...(headless ? [] : ['--start-maximized']),
     ],
-    userDataDir: './user_data',
-  };
-  if (USER_DATA_DIR) {
-    launchOptions.userDataDir = USER_DATA_DIR;
-  }
+    ignoreDefaultArgs: ['--enable-automation'],
+  });
 
-  const browser = await puppeteer.launch(launchOptions);
   try {
     const page = await browser.newPage();
     await page.setUserAgent(USER_AGENT);
-    await restoreSession(page);
+    await page.setViewport(DEFAULT_VIEWPORT);
     return { browser, page };
   } catch (err) {
     await browser.close();
@@ -653,7 +630,7 @@ async function run(res) {
       dryRun,
     };
 
-    console.log(results);
+    logger.info({ resultCount: results.length }, 'Weglot crawl results ready');
     
 
     if (success) {

@@ -1,10 +1,6 @@
-node_modules
-.cache
+node_modules/
 .env
-.session
-*.csv
-*.json
-!package.json
-!package-lock.json
-!user_data/**
+chrome_session/*
+!chrome_session/.gitkeep
+npm-debug.log*
 .DS_Store
