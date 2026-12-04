@@ -1,3 +1,4 @@
+const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
@@ -28,6 +29,8 @@ const logger = loggerFactory(SERVICE_NAME);
 const USER_DATA_DIR = String(
   process.env.WEGLOT_USER_DATA_DIR || path.join(__dirname, 'chrome_session')
 ).trim();
+// Login-page screenshots are saved in the project folder.
+const SCREENSHOT_DIR = path.join(__dirname, 'screenshots');
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
@@ -42,6 +45,18 @@ class WeglotAuthError extends Error {
     this.name = 'WeglotAuthError';
   }
 }
+
+// Weglot served a block page ("Invalid recaptcha" / "not allowed"). Retrying does not help.
+class WeglotBlockedError extends WeglotAuthError {
+  constructor(message) {
+    super(message);
+    this.name = 'WeglotBlockedError';
+    this.code = 'BLOCKED_BY_WEGLOT';
+  }
+}
+
+const MAX_LOGIN_ATTEMPTS = 3;
+const LOGIN_RETRY_DELAY_MS = 15000;
 
 // ==========================================
 // Session and authentication
@@ -74,11 +89,21 @@ async function gotoAfterLogin(page, targetUrl) {
   }
 }
 
+/** Clicks "Accept All" on the Axeptio cookie banner if it is showing. */
+async function dismissCookieBanner(page) {
+  const button = await page.$('#axeptio_btn_acceptAll').catch(() => null);
+  if (!button) return false;
+  await button.click().catch(() => {});
+  logger.info('Accepted the Weglot cookie banner');
+  await sleep(1000);
+  return true;
+}
+
 /**
  * Logs what the page shows: URL, title, login form text, its fields and
  * buttons, any error messages, and whether reCAPTCHA is on the page.
  */
-async function logLoginPageState(page, label) {
+async function logLoginPageState(page, label, { screenshot = false } = {}) {
   const state = await page
     .evaluate(() => {
       const textOf = (el) =>
@@ -110,13 +135,24 @@ async function logLoginPageState(page, label) {
     .catch((err) => ({ evaluateError: err.message, url: page.url() }));
 
   logger.warn({ label, ...state }, 'Weglot login page state');
+
+  if (screenshot) {
+    fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+    const file = path.join(SCREENSHOT_DIR, `weglot-login-${label}-${Date.now()}.png`);
+    await page
+      .screenshot({ path: file, fullPage: true })
+      .then(() => logger.warn({ label, file }, 'Weglot login screenshot saved'))
+      .catch((err) =>
+        logger.warn({ label, err: err.message }, 'Could not save Weglot login screenshot')
+      );
+  }
 }
 
 /**
  * Goes to the Weglot login page and signs in with WEGLOT_EMAIL and
  * WEGLOT_PASSWORD. The login button is the reCAPTCHA-enabled submit button.
  */
-async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
+async function attemptLogin(page, targetUrl) {
   await sleep(requestJitter());
   try {
     await page.goto(WEGLOT_LOGIN_URL, {
@@ -129,6 +165,10 @@ async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
       'Initial Weglot login navigation failed, checking login state anyway'
     );
   }
+
+  await dismissCookieBanner(page);
+  await logLoginPageState(page, 'root-page', { screenshot: true });
+  await throwIfBlocked(page);
 
   if (!(await isLoginPage(page))) {
     logger.info('Weglot session is active');
@@ -165,7 +205,8 @@ async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
   }
 
   await sleep(3000);
-  await logLoginPageState(page, 'after-submit');
+  await logLoginPageState(page, 'after-submit', { screenshot: true });
+  await throwIfBlocked(page);
 
   const deadline = Date.now() + LOGIN_TIMEOUT_MS;
   let lastStateLog = Date.now();
@@ -175,17 +216,57 @@ async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
       await gotoAfterLogin(page, targetUrl);
       return;
     }
+    await throwIfBlocked(page);
     if (Date.now() - lastStateLog >= 15000) {
       lastStateLog = Date.now();
-      await logLoginPageState(page, 'still-on-login');
+      await logLoginPageState(page, 'still-on-login', { screenshot: true });
     }
     await sleep(1500);
   }
 
-  await logLoginPageState(page, 'timeout');
+  await logLoginPageState(page, 'timeout', { screenshot: true });
   throw new WeglotAuthError(
     `Weglot login unsuccessful, still on ${page.url()}. If reCAPTCHA is blocking, run HEADLESS=false and sign in once manually.`
   );
+}
+
+/** Throws WeglotBlockedError when the page shows Weglot's block message. */
+async function throwIfBlocked(page) {
+  const text = await page
+    .evaluate(() => (document.body ? document.body.innerText : ''))
+    .catch(() => '');
+  if (/invalid recaptcha|not allowed in here/i.test(text)) {
+    logger.error({ url: page.url() }, 'Weglot blocked the login (BLOCKED_BY_WEGLOT)');
+    throw new WeglotBlockedError(
+      'BLOCKED_BY_WEGLOT: Weglot rejected this browser ("Invalid recaptcha"). Retrying will not help; ask Weglot to allow this server.'
+    );
+  }
+}
+
+/**
+ * Signs in up to MAX_LOGIN_ATTEMPTS times for transient failures. A block page
+ * stops at once, because retrying against it can lock the account.
+ */
+async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
+  let lastError;
+  for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
+    try {
+      return await attemptLogin(page, targetUrl);
+    } catch (err) {
+      if (err instanceof WeglotBlockedError || !(err instanceof WeglotAuthError)) {
+        throw err;
+      }
+      lastError = err;
+      logger.warn(
+        { attempt, maxAttempts: MAX_LOGIN_ATTEMPTS, err: err.message },
+        'Weglot login attempt failed'
+      );
+      if (attempt < MAX_LOGIN_ATTEMPTS) {
+        await sleep(LOGIN_RETRY_DELAY_MS * attempt);
+      }
+    }
+  }
+  throw lastError;
 }
 
 async function openWeglotSession({ headless = true } = {}) {
