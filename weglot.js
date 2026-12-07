@@ -244,28 +244,53 @@ async function throwIfBlocked(page) {
 }
 
 /**
- * Signs in up to MAX_LOGIN_ATTEMPTS times for transient failures. A block page
- * stops at once, because retrying against it can lock the account.
+ * Signs in up to MAX_LOGIN_ATTEMPTS times for transient failures.
+ * In production, a captcha/block page is also retried: refresh the login page and
+ * try again, up to MAX_LOGIN_ATTEMPTS times total.
  */
 async function ensureAuthenticated(page, targetUrl = WEGLOT_DASHBOARD_URL) {
+  const retryBlocked = process.env.NODE_ENV === 'production';
   let lastError;
+
   for (let attempt = 1; attempt <= MAX_LOGIN_ATTEMPTS; attempt++) {
     try {
       return await attemptLogin(page, targetUrl);
     } catch (err) {
-      if (err instanceof WeglotBlockedError || !(err instanceof WeglotAuthError)) {
+      const isBlocked = err instanceof WeglotBlockedError;
+      const canRetryBlocked = isBlocked && retryBlocked && attempt < MAX_LOGIN_ATTEMPTS;
+      const canRetryAuth = !isBlocked && err instanceof WeglotAuthError && attempt < MAX_LOGIN_ATTEMPTS;
+
+      if (!canRetryBlocked && !canRetryAuth) {
         throw err;
       }
+
       lastError = err;
       logger.warn(
-        { attempt, maxAttempts: MAX_LOGIN_ATTEMPTS, err: err.message },
-        'Weglot login attempt failed'
+        {
+          attempt,
+          maxAttempts: MAX_LOGIN_ATTEMPTS,
+          blocked: isBlocked,
+          err: err.message,
+        },
+        isBlocked
+          ? 'Weglot captcha/block detected, refreshing and retrying login'
+          : 'Weglot login attempt failed'
       );
-      if (attempt < MAX_LOGIN_ATTEMPTS) {
-        await sleep(LOGIN_RETRY_DELAY_MS * attempt);
+
+      await sleep(LOGIN_RETRY_DELAY_MS * attempt);
+
+      // On captcha/block, refresh and go back to the login page before the next try.
+      if (isBlocked) {
+        try {
+          await page.goto(WEGLOT_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          await sleep(2000);
+        } catch (navErr) {
+          logger.warn({ err: navErr.message }, 'Could not refresh login page after captcha/block');
+        }
       }
     }
   }
+
   throw lastError;
 }
 
